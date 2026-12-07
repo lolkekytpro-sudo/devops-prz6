@@ -1,0 +1,107 @@
+name: Deploy & Verify Monitoring Stack
+
+on:
+  push:
+    branches: ["monitoring"]
+  workflow_dispatch:
+
+jobs:
+  validate-and-deploy:
+    runs-on: self-hosted          # self-hosted раннер из Практики №3
+
+    env:
+      GRAFANA_PASSWORD: ${{ secrets.GRAFANA_PASSWORD }}
+      PG_EXPORTER_PASSWORD: ${{ secrets.PG_EXPORTER_PASSWORD }}
+      MATTERMOST_WEBHOOK_URL: ${{ secrets.MATTERMOST_WEBHOOK_URL }}
+      APP_NETWORK: app_net
+      MATTERMOST_NETWORK: ${{ vars.MATTERMOST_NETWORK || 'mattermost_network' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 1. Сначала валидация, потом деплой ─────────────────────────
+      - name: Validate Prometheus config (promtool)
+        run: |
+          set -euo pipefail
+          cd monitoring
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/prometheus/prometheus.yml":/etc/prometheus/prometheus.yml:ro \
+            -v "$PWD/prometheus/alerts":/etc/prometheus/alerts:ro \
+            prom/prometheus:v2.53.0 \
+            check config /etc/prometheus/prometheus.yml
+          echo "prometheus.yml + alert rules are valid"
+
+      - name: Validate Prometheus alert rules (promtool)
+        run: |
+          set -euo pipefail
+          cd monitoring
+          for f in prometheus/alerts/*.yml; do
+            docker run --rm --entrypoint promtool \
+              -v "$PWD/prometheus/alerts":/rules:ro \
+              prom/prometheus:v2.53.0 \
+              check rules "/rules/$(basename "$f")"
+          done
+          echo "All alert rule files are valid"
+
+      - name: Create .env from secrets
+        run: |
+          cat > monitoring/.env <<EOF
+          GRAFANA_PASSWORD=${GRAFANA_PASSWORD}
+          PG_EXPORTER_PASSWORD=${PG_EXPORTER_PASSWORD}
+          MATTERMOST_WEBHOOK_URL=${MATTERMOST_WEBHOOK_URL}
+          APP_NETWORK=${APP_NETWORK}
+          MATTERMOST_NETWORK=${MATTERMOST_NETWORK}
+          EOF
+
+      - name: Validate Compose file
+        run: docker compose -f monitoring/docker-compose.monitoring.yml config -q
+
+      # ── 2. Идемпотентный деплой ────────────────────────────────────
+      # Неизменённые контейнеры не пересоздаются; --remove-orphans убирает старые
+      - name: Deploy monitoring stack
+        run: |
+          cd monitoring
+          docker compose -f docker-compose.monitoring.yml up -d --remove-orphans
+          # Перечитать конфигурацию Prometheus без рестарта (--web.enable-lifecycle)
+          sleep 5
+          curl -fsS -X POST http://localhost:9090/-/reload || true
+
+      # ── 3. Верификация ─────────────────────────────────────────────
+      - name: Verify all Prometheus targets are UP
+        run: |
+          DOWN=1
+          for i in $(seq 1 12); do
+            TARGETS=$(curl -fsS http://localhost:9090/api/v1/targets || true)
+            TOTAL=$(echo "$TARGETS" | grep -o '"health":"[a-z]*"' | wc -l)
+            UP=$(echo "$TARGETS" | grep -o '"health":"up"' | wc -l)
+            DOWN=$((TOTAL - UP))
+            echo "targets: ${UP}/${TOTAL} up"
+            if [ "$TOTAL" -ge 4 ] && [ "$DOWN" -eq 0 ]; then
+              echo "All targets UP"
+              break
+            fi
+            sleep 10
+          done
+          if [ "$TOTAL" -lt 4 ] || [ "$DOWN" -ne 0 ]; then
+            echo "Some targets are DOWN:"
+            echo "$TARGETS"
+            exit 1
+          fi
+
+      - name: Verify Grafana is serving dashboards
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 12); do
+            curl -fs http://localhost:3000/api/health >/dev/null && break
+            sleep 5
+          done
+          curl -fsS http://localhost:3000/api/health
+          COUNT=$(curl -fsS -u "admin:${GRAFANA_PASSWORD}" \
+            "http://localhost:3000/api/search?type=dash-db" | grep -o '"type":"dash-db"' | wc -l)
+          echo "Grafana is healthy, ${COUNT} dashboards available"
+          [ "$COUNT" -ge 3 ] || { echo "Expected at least 3 dashboards (node/cadvisor/postgres)"; exit 1; }
+
+      - name: Remove .env with secrets
+        if: always()
+        run: rm -f monitoring/.env

@@ -1,0 +1,23 @@
+apiVersion: 1
+
+# Contact point: входящий вебхук Mattermost (Практика №4).
+# Mattermost принимает Slack-совместимый формат, поэтому тип интеграции — slack.
+contactPoints:
+  - orgId: 1
+    name: Mattermost
+    receivers:
+      - uid: mattermost-webhook
+        type: slack
+        settings:
+          url: $MATTERMOST_WEBHOOK_URL
+          username: Grafana
+        disableResolveMessage: false
+
+# Единый маршрут: все алерты уходят в Mattermost
+policies:
+  - orgId: 1
+    receiver: Mattermost
+    group_by: ["alertname", "job"]
+    group_wait: 30s
+    group_interval: 1m
+    repeat_interval: 4h
